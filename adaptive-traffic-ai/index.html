@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Adaptive Traffic & Green Corridor Simulator</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 20px; max-width: 1100px; }
+    .card { background: #1e293b; border-radius: 12px; padding: 18px; border: 1px solid #334155; }
+    canvas#map { width: 100%; height: 420px; background: #0b1220; border-radius: 8px; }
+    .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+    .kpi { background: #0f172a; padding: 12px; border-radius: 8px; text-align: center; }
+    .kpi .val { font-size: 20px; font-weight: 700; color: #38bdf8; }
+    .kpi.good .val { color: #22c55e; }
+    .kpi .lbl { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+    button { background: #22c55e; color: #052e16; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+    .legend { font-size: 12px; color: #cbd5e1; margin-top: 10px; display: flex; gap: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Adaptive Traffic & Emergency Green Corridor Simulator</h1>
+  <div class="sub">ML Speed Prediction (RandomForest) + Dynamic A* Routing + Signal Preemption</div>
+
+  <div class="grid">
+    <div class="card">
+      <canvas id="map" width="560" height="420"></canvas>
+      <div class="legend">
+        <span>🟢 AI Green Corridor</span>
+        <span>🟠 Static Distance Route</span>
+        <span>🔴 High Congestion Road</span>
+      </div>
+      <button onclick="startAmbulance()">▶ Dispatch Ambulance Simulation</button>
+    </div>
+
+    <div class="card">
+      <div class="kpis">
+        <div class="kpi"><div class="val" id="staticVal">--</div><div class="lbl">Static EVTT (min)</div></div>
+        <div class="kpi good"><div class="val" id="aiVal">--</div><div class="lbl">AI Corridor (min)</div></div>
+        <div class="kpi good"><div class="val" id="pctVal">--</div><div class="lbl">Time Saved</div></div>
+      </div>
+      <canvas id="chart" height="210"></canvas>
+      <p style="font-size:12px;color:#94a3b8;margin-top:14px;" id="metaInfo"></p>
+    </div>
+  </div>
+
+  <script>
+    let simData = null;
+    let ambStep = 0;
+    let animId = null;
+
+    function nodePos(id) {
+      const [r, c] = id.split(',').map(Number);
+      return { x: 80 + c * 130, y: 60 + r * 100 };
+    }
+
+    function drawMap(progress = 0) {
+      const canvas = document.getElementById('map');
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!simData) return;
+
+      // Draw all roads colored by density
+      simData.edges.forEach(e => {
+        const a = nodePos(e.u), b = nodePos(e.v);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = e.density > 0.72 ? '#ef4444' : e.density > 0.5 ? '#eab308' : '#334155';
+        ctx.stroke();
+      });
+
+      // Draw Static route (dashed orange)
+      ctx.save();
+      ctx.setLineDash([7, 7]);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#f97316';
+      ctx.beginPath();
+      simData.static_path.forEach((id, i) => {
+        const p = nodePos(id);
+        i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+      ctx.restore();
+
+      // Draw AI Green Corridor
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = '#22c55e';
+      ctx.beginPath();
+      simData.ai_path.forEach((id, i) => {
+        const p = nodePos(id);
+        i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+
+      // Draw intersections
+      simData.nodes.forEach(n => {
+        const p = nodePos(n.id);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
+        const onCorridor = simData.ai_path.includes(n.id);
+        ctx.fillStyle = n.id === simData.start ? '#38bdf8' : n.id === simData.end ? '#ef4444' : onCorridor ? '#22c55e' : '#64748b';
+        ctx.fill();
+      });
+
+      // Draw ambulance marker
+      const path = simData.ai_path;
+      const totalSegs = path.length - 1;
+      const clamped = Math.min(progress, totalSegs - 0.0001);
+      const idx = Math.floor(clamped);
+      const t = clamped - idx;
+      const p1 = nodePos(path[idx]);
+      const p2 = nodePos(path[idx + 1]);
+      const ax = p1.x + (p2.x - p1.x) * t;
+      const ay = p1.y + (p2.y - p1.y) * t;
+
+      ctx.beginPath();
+      ctx.arc(ax, ay, 9, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.font = 'bold 10px sans-serif';
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.fillText('+', ax, ay + 3.5);
+    }
+
+    function startAmbulance() {
+      cancelAnimationFrame(animId);
+      ambStep = 0;
+      const maxSteps = simData.ai_path.length - 1;
+      function tick() {
+        ambStep += 0.02;
+        drawMap(ambStep);
+        if (ambStep < maxSteps) animId = requestAnimationFrame(tick);
+      }
+      tick();
+    }
+
+    fetch('simulation_out.json')
+      .then(r => r.json())
+      .then(data => {
+        simData = data;
+        document.getElementById('staticVal').textContent = data.metrics.static_evtt_min;
+        document.getElementById('aiVal').textContent = data.metrics.ai_evtt_min;
+        document.getElementById('pctVal').textContent = data.metrics.pct_saved + '%';
+        document.getElementById('metaInfo').textContent =
+          `Scenario: Hour ${data.scenario.hour}:00 | Rain: ${data.scenario.rain ? 'Yes' : 'No'} | Model MAE: ${data.scenario.model_mae_kmph} km/h`;
+
+        drawMap(0);
+
+        new Chart(document.getElementById('chart'), {
+          type: 'bar',
+          data: {
+            labels: ['Static Fixed-Time', 'AI Green Corridor'],
+            datasets: [{
+              label: 'Emergency Travel Time (min)',
+              data: [data.metrics.static_evtt_min, data.metrics.ai_evtt_min],
+              backgroundColor: ['#f97316', '#22c55e'],
+              borderRadius: 6
+            }]
+          },
+          options: {
+            plugins: { legend: { display: false } },
+            scales: { y: { beginAtZero: true, ticks: { color: '#cbd5e1' } }, x: { ticks: { color: '#cbd5e1' } } }
+          }
+        });
+      });
+  </script>
+</body>
+</html>
